@@ -561,6 +561,21 @@ static bool replace_in_3mf_entry(const std::string& path, const std::string& suf
     return replaced;
 }
 
+// Adds an entry named `name` to the archive at `path`.
+static void add_3mf_entry(const std::string& path, const std::string& name, const std::string& data)
+{
+    std::vector<std::pair<std::string, std::string>> entries;
+    rewrite_3mf_entries(path, [&entries](std::string& entry_name, std::string& entry_data) {
+        entries.emplace_back(entry_name, entry_data);
+        return false;
+    });
+    Zipper out(path);
+    for (const auto& e : entries)
+        out.add_entry(e.first, e.second.data(), e.second.size());
+    out.add_entry(name, data.data(), data.size());
+    out.finalize();
+}
+
 // Stores `model` as a one-plate project.
 static void store_project(Model& model, const std::string& path, SaveStrategy strategy)
 {
@@ -732,6 +747,45 @@ TEST_CASE("A rack hotend's own diameter is stored in slice_info", "[3mf][MultiNo
                               std::regex("<filament id=\"1\"[^>]* nozzle_diameter=\"([0-9.]+)\"[^>]*/>")));
     INFO(filament_tag.str());
     CHECK_THAT(std::stod(filament_tag[1].str()), Catch::Matchers::WithinAbs(0.6, 1e-9));
+}
+
+TEST_CASE("Bambu Studio's painted brim type loads as painted, and OrcaSlicer's automatic ears stay automatic", "[3mf][Brim]")
+{
+    // OrcaSlicer up to 2.3.1 wrote Bambu Studio's application tag alone, next to a brim key only OrcaSlicer has.
+    struct Source { std::string metadata; std::string settings; BrimType expected; };
+    const Source source = GENERATE(
+        Source{R"(<metadata name="Application">BambuStudio-02.04.00.70</metadata>)", "", btPainted},
+        Source{R"(<metadata name="Application">BambuStudio-01.10.01.50</metadata>)", R"(, "brim_ears_max_angle": "125")", btEar},
+        Source{R"(<metadata name="Application">BambuStudio-01.10.01.50</metadata><metadata name="OrcaSlicer">2.5.0</metadata>)", "", btEar});
+    CAPTURE(source.metadata, source.settings);
+
+    ScopedTemporaryFile temp(".3mf");
+    write_named_cad_3mf(temp.string(), true);
+    REQUIRE(replace_in_3mf_entry(temp.string(), "3dmodel.model", "<resources>", source.metadata + "<resources>"));
+    REQUIRE(replace_in_3mf_entry(temp.string(), "model_settings.config", "<part id=\"1\"",
+        "<metadata key=\"brim_type\" value=\"brim_ears\"/><part id=\"1\""));
+    add_3mf_entry(temp.string(), "Metadata/project_settings.config",
+        R"({"from": "project", "name": "project_settings", "version": "02.04.00.70", "brim_type": "brim_ears")" + source.settings + "}");
+
+    ScopedTemporaryDir        backup_dir("orca_bambu_brim_dst");
+    Model                     model;
+    model.set_backup_path(backup_dir.string());
+    DynamicPrintConfig        config;
+    ConfigSubstitutionContext substitutions(ForwardCompatibilitySubstitutionRule::Enable);
+    PlateDataPtrs             plates;
+    std::vector<Preset*>      presets;
+    bool                      is_bbl_3mf = false, is_orca_3mf = false;
+    Semver                    version;
+    const bool loaded = load_bbs_3mf(temp.string().c_str(), &config, &substitutions, &model, &plates, &presets,
+        &is_bbl_3mf, &is_orca_3mf, &version, nullptr, LoadStrategy::LoadModel | LoadStrategy::LoadConfig);
+    release_PlateData_list(plates);
+    REQUIRE(loaded);
+
+    REQUIRE(config.has("brim_type"));
+    CHECK(config.option("brim_type")->getInt() == int(source.expected));
+    REQUIRE(model.objects.size() == 1);
+    REQUIRE(model.objects.front()->config.has("brim_type"));
+    CHECK(model.objects.front()->config.option("brim_type")->getInt() == int(source.expected));
 }
 
 TEST_CASE("A project with a plate id below 1 fails to load", "[3mf][Regression]")

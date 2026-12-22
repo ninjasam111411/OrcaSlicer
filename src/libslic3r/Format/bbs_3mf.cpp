@@ -1269,6 +1269,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
         //BBS: plater related structures
         bool m_is_bbl_3mf { false };
+        // Orca: the application tag is Bambu Studio's, which older OrcaSlicer versions also wrote.
+        bool m_has_bambu_studio_tag { false };
         bool m_parsing_slice_info { false };
         PlateDataMaps m_plater_data;
         PlateData* m_curr_plater;
@@ -1338,6 +1340,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         void _extract_print_config_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, DynamicPrintConfig& config, ConfigSubstitutionContext& subs_context, const std::string& archive_filename);
         //BBS: add project config file logic
         void _extract_project_config_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, DynamicPrintConfig& config, ConfigSubstitutionContext& subs_context, Model& model);
+        void _convert_bambu_painted_brim_ears(Model& model, DynamicPrintConfig& config, std::vector<Preset*>& project_presets) const;
         //BBS: extract project embedded presets
         void _extract_project_embedded_presets_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, std::vector<Preset*>&project_presets, Model& model, Preset::Type type, bool use_json = true);
 
@@ -1568,6 +1571,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             m_backup_path = model.get_backup_path();
         }
         bool result = _load_model_from_file(filename, model, plate_data_list, project_presets, config, config_substitutions, proFn, project, plate_id);
+        if (result)
+            _convert_bambu_painted_brim_ears(model, config, project_presets);
         if (is_bbl_3mf) {
             *is_bbl_3mf = m_is_bbl_3mf;
         }
@@ -2857,6 +2862,26 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             if (auto* curve_opt = config.option<ConfigOptionStrings>("filament_mixed_gradient_curve"))
                 Slic3r::sanitize_mixed_gradient_curve_array(curve_opt->values);
         }
+    }
+
+    // Orca: "brim_ears" is Bambu Studio's painted brim type, but selects automatic ears in OrcaSlicer.
+    void _BBS_3MF_Importer::_convert_bambu_painted_brim_ears(Model& model, DynamicPrintConfig& config, std::vector<Preset*>& project_presets) const
+    {
+        // Older OrcaSlicer projects only carry Bambu Studio's tag, but they store brim_ears_max_angle, which
+        // Bambu Studio doesn't have. Without the project settings the two can't be told apart.
+        if (!m_has_bambu_studio_tag || m_orca_slicer_version || !config.has("brim_type") || config.has("brim_ears_max_angle"))
+            return;
+
+        auto convert = [](DynamicPrintConfig& cfg) {
+            if (ConfigOption* opt = cfg.option("brim_type"); opt != nullptr && opt->getInt() == int(btEar))
+                opt->setInt(int(btPainted));
+        };
+        convert(config);
+        for (Preset* preset : project_presets)
+            convert(preset->config);
+        for (ModelObject* object : model.objects)
+            if (const ConfigOption* opt = object->config.option("brim_type"); opt != nullptr && opt->getInt() == int(btEar))
+                object->config.set_key_value("brim_type", new ConfigOptionEnum<BrimType>(btPainted));
     }
 
     //BBS: extract project embedded presets
@@ -4210,6 +4235,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             // SLIC3R_APP_KEY - SoftFever_VERSION
             if (boost::starts_with(m_curr_characters, "BambuStudio-")) {
                 m_is_bbl_3mf = true;
+                m_has_bambu_studio_tag = true;
                 m_bambuslicer_generator_version = Semver::parse(m_curr_characters.substr(12));
             }
             else if (boost::starts_with(m_curr_characters, "OrcaSlicer-")) {
